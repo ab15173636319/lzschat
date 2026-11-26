@@ -20,6 +20,16 @@ export class Conversation {
   @Trace createdAt: number
   @Trace updatedAt: number
   @Trace messages: ChatMessage[] = []
+  /** 前情摘要：最近窗口之前的旧消息压缩结果 */
+  @Trace summary: string = ''
+  /** 已纳入摘要的前缀消息条数 */
+  @Trace summarizedCount: number = 0
+  /** 摘要更新时间 */
+  @Trace summaryUpdatedAt: number = 0
+  /** 摘要请求进行中（仅内存，不持久化） */
+  summaryBusy: boolean = false
+  /** 摘要失效版本号，用于丢弃过期异步结果（仅内存，不持久化） */
+  summaryVersion: number = 0
 
   constructor(title: string) {
     Conversation.seq += 1
@@ -31,7 +41,8 @@ export class Conversation {
 
   /** 从持久化数据恢复 */
   static restore(id: string, title: string, createdAt: number, updatedAt: number,
-    messages: ChatMessage[]): Conversation {
+    messages: ChatMessage[], summary: string = '', summarizedCount: number = 0,
+    summaryUpdatedAt: number = 0): Conversation {
     const conversation = new Conversation(title)
     if (id.length > 0) {
       conversation.id = id
@@ -39,7 +50,18 @@ export class Conversation {
     conversation.createdAt = createdAt > 0 ? createdAt : Date.now()
     conversation.updatedAt = updatedAt > 0 ? updatedAt : conversation.createdAt
     conversation.messages = messages
+    conversation.summary = summary
+    conversation.summarizedCount = Math.min(Math.max(summarizedCount, 0), messages.length)
+    conversation.summaryUpdatedAt = summaryUpdatedAt
     return conversation
+  }
+
+  /** 清空摘要（编辑/删除早期消息后调用）；summaryBusy 交给进行中的请求收尾 */
+  resetSummary(): void {
+    this.summary = ''
+    this.summarizedCount = 0
+    this.summaryUpdatedAt = 0
+    this.summaryVersion += 1
   }
 
   get hasMessages(): boolean {

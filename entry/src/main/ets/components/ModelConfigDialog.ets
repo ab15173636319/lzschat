@@ -23,6 +23,7 @@ export default struct ModelConfigDialog {
   @Local draftApiKey: string = ''
   @Local draftModel: string = ''
   @Local draftContext: string = ''
+  @Local draftContextChars: string = ''
   @Local draftMaxTokens: string = ''
 
   aboutToAppear(): void {
@@ -112,6 +113,7 @@ export default struct ModelConfigDialog {
     this.draftApiKey = ''
     this.draftModel = ''
     this.draftContext = '40'
+    this.draftContextChars = '48000'
     this.draftMaxTokens = '4096'
     this.editing = true
   }
@@ -123,6 +125,7 @@ export default struct ModelConfigDialog {
     this.draftApiKey = profile.apiKey
     this.draftModel = profile.model
     this.draftContext = `${profile.contextMessages}`
+    this.draftContextChars = `${profile.contextChars}`
     this.draftMaxTokens = `${profile.maxTokens}`
     this.editing = true
   }
@@ -161,6 +164,13 @@ export default struct ModelConfigDialog {
     if (maxTokens > 32768) {
       maxTokens = 32768
     }
+    let contextChars = this.parseNumber(this.draftContextChars, 48000)
+    if (contextChars < 4000) {
+      contextChars = 4000
+    }
+    if (contextChars > 200000) {
+      contextChars = 200000
+    }
 
     if (this.editingId.length === 0) {
       const profile = ModelProfile.createBlank(baseUrl)
@@ -169,6 +179,7 @@ export default struct ModelConfigDialog {
       profile.apiKey = this.draftApiKey.trim()
       profile.model = model
       profile.contextMessages = contextMessages
+      profile.contextChars = contextChars
       profile.maxTokens = maxTokens
       this.settings.add(profile)
       this.toast(`已添加并切换到 ${name}`)
@@ -183,6 +194,7 @@ export default struct ModelConfigDialog {
       existing.apiKey = this.draftApiKey.trim()
       existing.model = model
       existing.contextMessages = contextMessages
+      existing.contextChars = contextChars
       existing.maxTokens = maxTokens
       this.toast('配置已保存')
     }
@@ -571,6 +583,31 @@ export default struct ModelConfigDialog {
                 this.draftContext = value
               })
             Text('每次请求携带的最近消息条数（2-200），越大上下文越完整、消耗也越大')
+              .width("100%")
+              .fontSize(11)
+              .fontColor($r("app.color.text_secondary"))
+          }
+          .width("100%")
+
+          Column({ space: 6 }) {
+            Text('上下文字符预算')
+              .width("100%")
+              .fontSize(12)
+              .fontColor($r("app.color.text_secondary"))
+            TextInput({ text: this.draftContextChars, placeholder: '48000' })
+              .type(InputType.Number)
+              .width("100%")
+              .height(42)
+              .fontSize(14)
+              .fontColor($r("app.color.primary_font_color"))
+              .placeholderColor($r("app.color.input_placeholder"))
+              .backgroundColor($r("app.color.card_sub_bg"))
+              .borderRadius(10)
+              .padding({ left: 12, right: 12 })
+              .onChange((value: string) => {
+                this.draftContextChars = value
+              })
+            Text('最近对话消息的总字符预算（4000-200000），越大上下文越完整、消耗也越大')
               .width("100%")
               .fontSize(11)
               .fontColor($r("app.color.text_secondary"))

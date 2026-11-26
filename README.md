@@ -45,11 +45,19 @@
 - **常用提示词**：保存在本地，作为新对话空态的快捷发送按钮，点击即作为用户消息发出
 - 首次启动预置 3 套系统提示词（通用助手 / 代码助手 / 翻译润色）与 3 条常用提示词
 
+### 长对话上下文（前情摘要）
+
+- 最近窗口之外的旧消息会滚动压缩成一段**前情摘要**，随会话持久化；每累积约 20 条消息或 4000 字符触发一次增量更新，合并「已有摘要 + 新增对话」，保留人物/关系/设定/关键事件/承诺/未解决线索
+- 摘要生成复用当前模型的非流式接口（`temperature 0.3`，最多 600 tokens），异步执行，不阻塞聊天；失败保留旧摘要，下轮重试
+- 还没有摘要时，会先把会话开头的 6 条消息（最多 2000 字）作为「开场与设定」注入，避免首次请求就丢掉角色卡/开场
+- 编辑或删除摘要覆盖区内的消息会清空摘要并重建，避免旧摘要引用已删除内容
+- 摘要与最近的历史消息一起注入 system 消息，因此长对话仍能延续早期设定
+
 ### 长期记忆（简单向量库）
 
-- `SimpleVectorStore` 在内存中索引所有会话最近 150 条消息（总量上限 3000 条），中文按「单字 + 二元组」、英文按整词构造词频向量，用余弦相似度检索
-- 每次组装请求时，用最新用户消息检索最相关的历史片段（top3、相似度阈值 0.08），合并进 `system` 消息作为长期记忆；跨会话的历史也能被召回
-- 索引按「会话数 + 消息数 + 最近更新时间」签名懒重建，无需额外持久化；生成 3 条候选选项时同样会带上这段记忆
+- `SimpleVectorStore` 在内存中按会话增量索引：当前会话最多 800 条、其他会话各 80 条、总量 5000 条；中文按「单字 + 二元组」、英文按整词构造词频向量，用余弦相似度检索
+- 每次组装请求时，用「最新用户消息 + 最新 AI 回复 + 会话标题」检索：当前会话优先取 4 条，跨会话最多 2 条（相似度 ≥ 0.2）；命中消息会扩展成完整的一问一答片段后注入，避免单条消息断章取义
+- 索引按「每个会话的消息数 + 更新时间」签名增量重建，无需额外持久化；生成 3 条候选选项时同样会带上这段记忆
 
 ### 其他
 
@@ -67,7 +75,7 @@
    - **接口地址**：默认 `https://api.deepseek.com/v1`，任何 OpenAI 兼容服务均可
    - **API Key**：对应平台的 Key
    - **模型**：默认 `deepseek-chat`
-   - **上下文消息数 / 最大回复 tokens**：默认 40 / 4096，按模型能力调整
+   - **上下文消息数 / 上下文字符预算 / 最大回复 tokens**：默认 40 / 48000 / 4096，按模型能力调整；字符预算越大越能带更多历史，注意模型窗口
 4. 保存后自动选中，输入消息即可对话。
 5. 左上角菜单打开侧边栏：全部对话（新建 / 切换 / 删除）、模型（切换）、提示词（系统 / 常用）。
 
@@ -91,22 +99,24 @@
 entry/src/main/ets
 ├── model
 │   ├── ChatMessage.ets        # 消息模型（角色、内容、状态、错误、时间）
-│   ├── Conversation.ets       # 会话：标题、预览、时间标签、消息列表
-│   ├── ConversationStore.ets  # 多会话状态 + 序列化 + 持久化
+│   ├── Conversation.ets       # 会话：标题、摘要、预览、时间标签、消息列表
+│   ├── ConversationStore.ets  # 多会话状态 + 序列化 + 持久化 + 摘要游标修正
 │   ├── PromptItem.ets         # 单条提示词
 │   ├── PromptSettings.ets     # 提示词库（系统 + 常用）+ 持久化
 │   ├── AiSettings.ets         # 多模型配置集合 + 旧版迁移 + 持久化
-│   └── ModelProfile.ets       # 单个模型配置（URL 补全、参数裁剪）
+│   └── ModelProfile.ets       # 单个模型配置（URL 补全、上下文/参数裁剪）
 ├── service
 │   ├── ChatService.ets        # OpenAI 兼容流式请求 + SSE 解析 + 非流式补全 + 错误文案
 │   ├── BalanceService.ets     # DeepSeek 余额查询
-│   └── SimpleVectorStore.ets  # 简单向量库：历史对话相似度检索
+│   ├── SummaryService.ets     # 前情摘要：prompt 构造 + 非流式生成 + 清洗
+│   ├── ContextPolicy.ets      # 纯上下文策略：最近窗口、摘要游标、早期锚点
+│   └── SimpleVectorStore.ets  # 简单向量库：按会话增量索引 + 相似度检索
 ├── utils
 │   ├── ChatTextParser.ets     # 括号旁白解析，拆分正文 / 旁白片段
 │   ├── Clipboard.ets          # 会话文本格式化 + 系统剪贴板
 │   └── getSystemSafeAreaParams.ets # 安全区高度
 ├── store
-│   ├── useChat.ets            # 聊天核心：发送 / 停止 / 重试 / 会话切换 / 编辑 / 删除
+│   ├── useChat.ets            # 聊天核心：发送 / 停止 / 重试 / 会话切换 / 编辑 / 删除 / 摘要调度
 │   ├── useConversationActions.ets # 长按菜单 / 多选 / 消息菜单 / 编辑弹窗状态
 │   ├── useBalance.ets         # 余额查询状态
 │   ├── useModelDialog.ets     # 模型弹窗显隐
@@ -143,10 +153,11 @@ ChatStore ──► Conversation.messages（追加 user 消息）
         ├─► persistConversations()  ← 立即落盘
         │
         └─► requestCompletion()
-              ├─ buildHistory()：system 提示词 + 最近 N 条有效消息（字符预算裁剪）
+              ├─ buildHistory()：system（提示词 + 前情摘要 / 早期锚点 + 向量记忆）+ 最近 N 条有效消息（轮次成对、字符预算）
               ├─ ChatService.stream()：requestInStream + SSE 增量回调
               │      └─ onDelta → aiMessage.content += delta（@Trace 驱动气泡刷新）
               └─ 结束 / 停止 / 失败 → 更新消息状态 → persistConversations()
+                    └─ 回复完成：异步更新前情摘要（非阻塞）
 ```
 
 状态全部挂在 `AppStorageV2` 单例上，组件通过 `useChat()` / `useAiSettings()` / `usePromptSettings()` / `useConversationActions()` 等 hook 取同一份实例；写入通过 `@Trace` 字段整体替换（`this.messages = next`）触发刷新。
@@ -157,8 +168,8 @@ ChatStore ──► Conversation.messages（追加 user 消息）
 
 | key | 结构 |
 | --- | --- |
-| `lzs_conversations` | `{ activeId, conversations: [{ id, title, createdAt, updatedAt, messages: [{ id, role, content, status, error, createdAt }] }] }` |
-| `lzs_ai_settings` | `{ activeId, profiles: [{ id, name, baseUrl, apiKey, model, temperature, contextMessages, maxTokens }] }` |
+| `lzs_conversations` | `{ activeId, conversations: [{ id, title, createdAt, updatedAt, messages: [...], summary, summarizedCount, summaryUpdatedAt }] }` |
+| `lzs_ai_settings` | `{ activeId, profiles: [{ id, name, baseUrl, apiKey, model, temperature, contextMessages, contextChars, maxTokens }] }` |
 | `lzs_prompts` | `{ activeSystemId, commonPrompt, systemPrompts: [{ id, name, content, autoOptions }], userPrompts: [...] }` |
 
 - 写入时机：发送消息、回复结束/停止、切换/新建/删除会话、修改消息、修改模型或提示词——每次变更后调用 `PersistenceV2.save(key)` 立即落盘
@@ -173,12 +184,14 @@ ChatStore ──► Conversation.messages（追加 user 消息）
 | 会话数 | 30（超出时丢弃最旧的，当前会话一定保留） | `ConversationStore.MAX_CONVERSATIONS` |
 | 单会话消息数 | 持久化最近 500 条 | `MAX_MESSAGES_PER_CONVERSATION` |
 | 单次请求消息数 | 模型配置的上下文消息数，2–200（全局上限 200） | `useChat.MAX_CONTEXT_MESSAGES` |
-| 单次请求字符预算 | 约 32000 字符，从最新往前取，最新一条必带 | `MAX_CONTEXT_CHARS` |
+| 单次请求字符预算 | 模型配置的 `contextChars`，默认 48000，范围 4000–200000；最近窗口按轮次成对截取 | `ModelProfile.resolveContextChars()` |
+| 前情摘要 | 未摘要前缀 ≥20 条或 ≥4000 字触发；单次输入 ≤12000 字，输出 ≤1200 字 | `SummaryService` |
+| 早期锚点 | 无摘要时取会话开头 6 条、≤2000 字 | `useChat.EARLY_ANCHOR_*` |
 | 单条消息长度 | 12000 字（输入框 `maxLength`） | `InputArea` |
 | 最大回复 tokens | 0–32768，0 表示交给服务端默认值 | `ModelProfile.resolveMaxTokens()` |
 | 单次响应上限 | 8 MB，超出立即中断并提示数据异常 | `ChatService.MAX_BODY_LENGTH` |
 | 超时 | 连接 30s；`readTimeout = 0`（SSE 两次数据间可能长时间静默，避免 60s 误杀） | `ChatService` |
-| 向量索引 | 每个会话最近 150 条、总量 3000 条、命中 top3、相似度阈值 0.08 | `SimpleVectorStore` |
+| 向量索引 | 当前会话 800 条、其他会话各 80 条、总量 5000；当前会话优先取 4、跨会话 2 条（阈值 0.2），总记忆 ≤3000 字 | `SimpleVectorStore` / `useChat` |
 | 候选选项 | 每次 3 条，单条最多 40 字 | `useChat.parseOptionLines` |
 
 ## 实现要点
@@ -186,8 +199,9 @@ ChatStore ──► Conversation.messages（追加 user 消息）
 - **SSE 解析**：`requestInStream` + `on('dataReceive')`，`TextDecoder.decodeToString(..., { stream: true })` 处理跨块多字节 UTF-8；按 `\n` 缓冲分行，只处理 `data:` 前缀行，兼容 `data: [DONE]`、流内 `error` 对象、以及非 JSON 注释行；网关忽略 `stream:true` 直接返回完整 JSON 时，从 `choices[0].message.content` 兜底取全文
 - **并发安全**：`ChatService` 维护请求代际 token（`cancel()` 自增），`ChatStore` 维护请求序号（`requestSeq`），回调里的旧请求一律丢弃，停止或切会话后立刻发新消息不会串数据
 - **流式渲染性能**：消息列表用 `message.id` 作稳定 key，流式追加内容时不重建整个列表；仅靠 `@Trace` 字段与 `tick` 版本号驱动滚动
-- **历史裁剪**：`buildHistory()` 从最新往前收集，跳过空内容、错误状态与正在生成的占位消息，跳过当前 AI 占位消息自身；超过字符预算即停止，保证最新一轮一定带上
-- **向量记忆**：`buildHistory()` 调用 `SimpleVectorStore` 检索相关历史片段，并把记忆合并进 system 消息（兼容只接受单条 system 的服务）；检索结果排除已在最近上下文里的消息，避免重复
+- **历史裁剪**：`selectRecentHistory()` 从最新往前收集，跳过空内容、错误状态与正在生成的占位消息，跳过当前 AI 占位消息自身；受条数与模型配置的 `contextChars` 双重限制，最新一轮必带，并自动补齐配对的用户提问，避免窗口从一条「没有提问的回答」开始
+- **前情摘要**：`maybeUpdateSummary()` 在回复完成 / 会话激活时异步滚动更新摘要；`runSummary()` 用游标、版本号与会话存在性校验丢弃过期结果；摘要与早期锚点都合并进 system 消息
+- **向量记忆**：`buildMemoryMessage()` 用「最新用户消息 + 最新 AI 回复 + 标题」检索，当前会话优先、跨会话限量；命中消息扩展为一问一答片段并排除最近窗口内消息，合并进单条 system 消息，避免部分服务不接受多条 system
 - **候选选项**：生成请求使用独立的「玩家发言候选生成器」系统提示（不注入角色扮演设定），把历史记录按【玩家】/【角色】标注成一段对话记录，只要求模型输出玩家发言；解析时过滤误生成的 AI/角色台词、去掉「玩家：」等前缀与编号，取前 3 条。候选项作为消息列表尾部的 `ListItem` 渲染在最后一条 AI 回复下方（完整多行展示，不截断）；`suggestedOptions` 在发送、停止、切换会话时自动清空，点击选项发送后立即隐藏，并用序号防止旧请求覆盖新选项
 - **括号旁白**：`parseChatText()` 逐个字符扫描 `(` / `（` 到最近的 `)` / `）`；未闭合时剩余文本暂按正文显示（流式中常见），闭合后自动切换成旁白
 - **长按识别**：会话行用「手动 450ms 计时器 + `LongPressGesture`」双保险触发菜单，手指移动超过 15vp 视为滚动列表并取消，避免误触
@@ -206,6 +220,9 @@ hvigorw assembleHap --mode module -p product=default -p buildMode=debug
 ## 已知限制
 
 - API Key 以明文保存在应用本地持久化数据中，仅适合个人调试；生产环境建议使用 Asset Store 或自建后端中转
+- 前情摘要会额外调用一次模型（约每 20 条未摘要消息），对费用敏感时可关闭提示词里的候选选项、降低 `contextChars` 或缩短会话
+- 向量记忆是本地词频向量（非 embedding），语义泛化能力有限；长期事实主要依赖前情摘要
+- 默认 `contextChars = 48000`，模型上下文窗口较小时建议在模型配置里调低，避免请求超限
 - 若使用 `http://` 本地服务（如 Ollama），系统可能拒绝明文请求（错误码 `2300997`），需改用 HTTPS 或配置网络安全策略
 - 余额查询依赖 DeepSeek 的 `/user/balance`（挂在域名根路径，不在 `/v1` 下），其他兼容服务返回 404 时提示「当前服务不支持余额查询」
 - 界面未暴露 `temperature` 配置项，统一使用默认值 `0.7`

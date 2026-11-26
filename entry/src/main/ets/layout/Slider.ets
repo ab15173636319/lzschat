@@ -155,7 +155,7 @@ export default struct SliderBar {
       return ''
     }
     const maxTokens = profile.resolveMaxTokens()
-    return `上下文 ${profile.resolveContextMessages()} 条 · 回复上限 ${maxTokens === 0 ? '默认' : maxTokens + ' tokens'}`
+    return `上下文 ${profile.resolveContextMessages()} 条 / ${profile.resolveContextChars()} 字 · 回复上限 ${maxTokens === 0 ? '默认' : maxTokens + ' tokens'}`
   }
 
   build() {

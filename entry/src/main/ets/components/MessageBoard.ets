@@ -32,6 +32,8 @@ export default struct MessageBoard {
 
   aboutToAppear(): void {
     this.scrollToBottom()
+    // 应用启动/切换会话后，异步补齐前情摘要（不阻塞界面）
+    this.chat.warmUpSummary()
   }
 
   // 每次流式内容变化都滚到底部（tick 由 store 维护）

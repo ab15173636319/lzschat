@@ -1,6 +1,7 @@
 import { AppStorageV2, PersistenceV2 } from '@kit.ArkUI'
 import { ChatMessage, ChatRole, MessageStatus } from './ChatMessage'
 import { Conversation, DEFAULT_CONVERSATION_TITLE } from './Conversation'
+import { adjustSummaryCursor } from '../service/ContextPolicy'
 
 /** 内存 store 键 */
 const STORE_KEY = 'lzs_conversations_state'
@@ -27,6 +28,12 @@ interface ConversationDto {
   createdAt?: number
   updatedAt?: number
   messages?: MessageDto[]
+  /** 前情摘要 */
+  summary?: string
+  /** 已纳入摘要的前缀消息条数 */
+  summarizedCount?: number
+  /** 摘要更新时间 */
+  summaryUpdatedAt?: number
 }
 
 interface ConversationsDto {
@@ -241,27 +248,39 @@ function conversationFromDto(dto: ConversationDto): Conversation {
     }
   }
   const title = dto.title !== undefined && dto.title.trim().length > 0 ? dto.title : DEFAULT_CONVERSATION_TITLE
+  const summary = dto.summary !== undefined ? dto.summary : ''
+  const cursor = dto.summarizedCount !== undefined ? dto.summarizedCount : 0
+  const summaryUpdatedAt = dto.summaryUpdatedAt !== undefined ? dto.summaryUpdatedAt : 0
   return Conversation.restore(
     dto.id !== undefined ? dto.id : '',
     title,
     dto.createdAt !== undefined ? dto.createdAt : 0,
     dto.updatedAt !== undefined ? dto.updatedAt : 0,
-    messages
+    messages,
+    summary,
+    cursor,
+    summaryUpdatedAt
   )
 }
 
 function conversationToDto(conversation: Conversation): ConversationDto {
   const messages: MessageDto[] = []
+  const total = conversation.messages.length
   const recent = conversation.messages.slice(-MAX_MESSAGES_PER_CONVERSATION)
   for (const message of recent) {
     messages.push(messageToDto(message))
   }
+  // 持久化会丢弃更早的消息，摘要游标需要同步右移
+  const summarizedCount = adjustSummaryCursor(total, recent.length, conversation.summarizedCount)
   const dto: ConversationDto = {
     id: conversation.id,
     title: conversation.title,
     createdAt: conversation.createdAt,
     updatedAt: conversation.updatedAt,
-    messages: messages
+    messages: messages,
+    summary: conversation.summary,
+    summarizedCount: summarizedCount,
+    summaryUpdatedAt: conversation.summaryUpdatedAt
   }
   return dto
 }

@@ -14,6 +14,7 @@ interface ProfileDto {
   model?: string
   temperature?: number
   contextMessages?: number
+  contextChars?: number
   maxTokens?: number
 }
 
@@ -139,6 +140,7 @@ function toDto(profile: ModelProfile): ProfileDto {
     model: profile.model,
     temperature: profile.temperature,
     contextMessages: profile.contextMessages,
+    contextChars: profile.contextChars,
     maxTokens: profile.maxTokens
   }
   return dto
@@ -174,6 +176,7 @@ function profileFromDto(dto: ProfileDto): ModelProfile {
   profile.model = dto.model !== undefined ? dto.model : ''
   profile.temperature = dto.temperature !== undefined ? dto.temperature : 0.7
   profile.contextMessages = dto.contextMessages !== undefined ? dto.contextMessages : 40
+  profile.contextChars = dto.contextChars !== undefined ? dto.contextChars : 48000
   profile.maxTokens = dto.maxTokens !== undefined ? dto.maxTokens : 4096
   return profile
 }

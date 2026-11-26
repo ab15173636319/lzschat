@@ -15,6 +15,8 @@ export class ModelProfile {
   @Trace temperature: number = 0.7
   /** 每次请求携带的最近消息条数（越多上下文越强，消耗也越大） */
   @Trace contextMessages: number = 40
+  /** 最近对话消息的总字符预算（越大上下文越完整，消耗也越大） */
+  @Trace contextChars: number = 48000
   /** 最大回复 tokens，0 表示使用服务端默认值 */
   @Trace maxTokens: number = 4096
 
@@ -62,6 +64,18 @@ export class ModelProfile {
     return value
   }
 
+  /** 上下文字符预算（4000 ~ 200000） */
+  resolveContextChars(): number {
+    const value = Math.floor(this.contextChars)
+    if (value < 4000) {
+      return 4000
+    }
+    if (value > 200000) {
+      return 200000
+    }
+    return value
+  }
+
   /** 最大回复 tokens（0 表示不传，交给服务端默认值；上限 32768） */
   resolveMaxTokens(): number {
     const value = Math.floor(this.maxTokens)
@@ -100,6 +114,7 @@ export class ModelProfile {
     this.model = other.model
     this.temperature = other.temperature
     this.contextMessages = other.contextMessages
+    this.contextChars = other.contextChars
     this.maxTokens = other.maxTokens
   }
 }

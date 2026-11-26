@@ -6,14 +6,29 @@ import { ConversationStore, persistConversations, useConversationStore } from '.
 import { ModelProfile } from '../model/ModelProfile'
 import { DEFAULT_SYSTEM_PROMPT, PromptSettings, usePromptSettings } from '../model/PromptSettings'
 import { ChatApiMessage, ChatCompleteOptions, ChatService, ChatStreamOptions } from '../service/ChatService'
+import { buildEarlyAnchor, RecentSelection, selectRecentHistory } from '../service/ContextPolicy'
 import { MemorySnippet, SimpleVectorStore } from '../service/SimpleVectorStore'
+import { generateSummary, selectSummaryChunk, SUMMARY_MIN_CHARS, SUMMARY_MIN_MESSAGES } from '../service/SummaryService'
 
 /** 上下文消息的条数上限（单个模型设置里还能再调小/调大，这里只是全局兜底） */
 const MAX_CONTEXT_MESSAGES = 200
-/** 上下文消息的总字符预算，避免超长对话撑爆模型上下文窗口（约 3 万字符） */
-const MAX_CONTEXT_CHARS = 32000
-/** 注入上下文的历史记忆条数 */
-const MEMORY_TOP_K = 3
+/** 上下文字符预算的全局硬上限 */
+const MAX_CONTEXT_CHARS_LIMIT = 200000
+/** 无摘要时注入会话开头的锚点消息条数/字符上限 */
+const EARLY_ANCHOR_MESSAGES = 6
+const EARLY_ANCHOR_MAX_CHARS = 2000
+/** 向量记忆：当前会话/跨会话片段数、跨会话最低分、总字符上限 */
+const MEMORY_TOP_K_CURRENT = 4
+const MEMORY_TOP_K_CROSS = 2
+const MEMORY_CROSS_MIN_SCORE = 0.2
+const MEMORY_MAX_CHARS = 3000
+/** 单条扩展片段里每条消息最多保留的字符数 */
+const MEMORY_MESSAGE_MAX_CHARS = 800
+const MEMORY_QUERY_MAX_CHARS = 1500
+const MEMORY_SEARCH_LIMIT = 20
+/** 摘要：每次回复最多处理 1 个 chunk，会话激活预热最多 2 个 */
+const SUMMARY_REPLY_CHUNKS = 1
+const SUMMARY_WARMUP_CHUNKS = 2
 /** 生成选项时带上的最近消息条数 */
 const SUGGESTION_HISTORY = 12
 /** 生成「3 条玩家候选发言」的系统指令（不注入角色扮演提示词，避免模型顺着 AI 角色说话） */
@@ -198,6 +213,10 @@ export class ChatStore {
     if (this.conversationStore.switchTo(id)) {
       this.tick += 1
       persistConversations(this.conversationStore)
+      const active = this.conversationStore.active
+      if (active !== null) {
+        this.maybeUpdateSummary(active, SUMMARY_WARMUP_CHUNKS)
+      }
     }
   }
 
@@ -256,6 +275,7 @@ export class ChatStore {
     if (index < 0) {
       return false
     }
+    this.invalidateSummary(conversation, index)
     this.clearSuggestions()
     if (this.isSending && this.conversationStore.activeId === conversationId) {
       this.stop()
@@ -298,6 +318,7 @@ export class ChatStore {
     if (userIndex < 0) {
       return false
     }
+    this.invalidateSummary(conversation, userIndex)
     const kept = conversation.messages.slice(0, userIndex)
     const newMessage = new ChatMessage(ChatRole.USER, content)
     kept.push(newMessage)
@@ -382,6 +403,7 @@ export class ChatStore {
     if (kept.length === 0) {
       return
     }
+    this.invalidateSummary(conversation, kept.length)
     conversation.messages = kept
     conversation.updatedAt = Date.now()
     persistConversations(this.conversationStore)
@@ -440,43 +462,151 @@ export class ChatStore {
     return ''
   }
 
-  /**
-   * 用简单向量库检索与当前话题相关的历史片段，拼成一段 memory system message。
-   * includedIds 是已经放进最近上下文的消息，避免重复注入。
-   */
-  private buildMemoryMessage(conversation: Conversation, includedIds: string[],
-    userLabel: string = '你', assistantLabel: string = 'AI'): string {
-    const query = this.latestUserContent(conversation)
-    if (query.length < 2) {
+  /** 最近一条有内容的 AI 回复 */
+  private latestAssistantContent(conversation: Conversation): string {
+    for (let i = conversation.messages.length - 1; i >= 0; i--) {
+      const message = conversation.messages[i]
+      if (message.role === ChatRole.ASSISTANT && message.content.trim().length > 0 &&
+        message.status !== MessageStatus.ERROR && message.status !== MessageStatus.STREAMING) {
+        return message.content.trim()
+      }
+    }
+    return ''
+  }
+
+  /** 向量检索查询：最新用户消息 + 最新 AI 回复 + 会话标题 */
+  private buildMemoryQuery(conversation: Conversation): string {
+    const parts: string[] = []
+    const user = this.latestUserContent(conversation)
+    if (user.length > 0) {
+      parts.push(user)
+    }
+    const assistant = this.latestAssistantContent(conversation)
+    if (assistant.length > 0) {
+      parts.push(assistant.length > 500 ? assistant.substring(0, 500) : assistant)
+    }
+    const title = conversation.title.trim()
+    if (title.length > 0) {
+      parts.push(title)
+    }
+    let query = parts.join('\n')
+    if (query.length > MEMORY_QUERY_MAX_CHARS) {
+      query = query.substring(0, MEMORY_QUERY_MAX_CHARS)
+    }
+    return query
+  }
+
+  /** 把向量命中的消息扩展成「一问一答」片段；跨会话时带上来源标题 */
+  private expandMemorySnippet(hit: MemorySnippet, includedIds: string[],
+    userLabel: string, assistantLabel: string, currentConversationId: string): string {
+    const conversation = this.conversationStore.find(hit.conversationId)
+    if (conversation === null) {
       return ''
     }
-    this.memoryStore.rebuild(this.conversationStore.conversations)
-    const hits: MemorySnippet[] = this.memoryStore.search(query, 8)
+    let index = hit.messageIndex
+    if (index < 0 || index >= conversation.messages.length ||
+      conversation.messages[index].id !== hit.messageId) {
+      index = -1
+      for (let i = 0; i < conversation.messages.length; i++) {
+        if (conversation.messages[i].id === hit.messageId) {
+          index = i
+          break
+        }
+      }
+    }
+    if (index < 0) {
+      return ''
+    }
+    const target = conversation.messages[index]
+    let start = index
+    let end = index
+    if (target.role === ChatRole.USER) {
+      end = Math.min(index + 1, conversation.messages.length - 1)
+    } else {
+      start = Math.max(index - 1, 0)
+    }
     const lines: string[] = []
-    for (const hit of hits) {
-      if (includedIds.indexOf(hit.messageId) >= 0) {
+    for (let i = start; i <= end; i++) {
+      const message = conversation.messages[i]
+      if (message.content.trim().length === 0) {
         continue
       }
-      const speaker = hit.role === ChatRole.USER ? userLabel : assistantLabel
-      const from = hit.conversationId === conversation.id ? '' : `来自「${hit.conversationTitle}」`
-      lines.push(`- ${from}${speaker}：${hit.text}`)
-      if (lines.length >= MEMORY_TOP_K) {
-        break
+      if (message.status === MessageStatus.ERROR || message.status === MessageStatus.STREAMING) {
+        continue
       }
+      if (includedIds.indexOf(message.id) >= 0) {
+        continue
+      }
+      const speaker = message.role === ChatRole.USER ? userLabel : assistantLabel
+      const text = message.content.trim()
+      const shortened = text.length > MEMORY_MESSAGE_MAX_CHARS ?
+        `${text.substring(0, MEMORY_MESSAGE_MAX_CHARS)}…` : text
+      lines.push(`${speaker}：${shortened}`)
     }
     if (lines.length === 0) {
       return ''
     }
-    return `以下是与当前话题相关的历史对话片段，供参考：\n${lines.join('\n')}`
+    const body = lines.join('\n')
+    if (hit.conversationId === currentConversationId) {
+      return body
+    }
+    return `来自「${hit.conversationTitle}」\n${body}`
   }
 
   /**
-   * 组装请求历史：系统提示词 + 向量库检索到的历史记忆 + 最近若干条有效消息。
-   *
-   * 同时受两个限制：
-   * - 每个模型配置里的「上下文消息数」（默认 40，最多 200 条）
-   * - 总字符预算 MAX_CONTEXT_CHARS，防止超长单条消息 / 长对话超出上下文窗口
-   * 从最新消息往前取，保证最新一轮对话一定被带上。
+   * 用简单向量库检索与当前话题相关的历史片段。
+   * includedIds 是已经放进最近上下文的消息，避免重复注入。
+   */
+  private buildMemoryMessage(conversation: Conversation, includedIds: string[],
+    userLabel: string = '你', assistantLabel: string = 'AI'): string {
+    const query = this.buildMemoryQuery(conversation)
+    if (query.length < 2) {
+      return ''
+    }
+    this.memoryStore.rebuild(this.conversationStore.conversations, conversation.id)
+    const hits: MemorySnippet[] = this.memoryStore.search(query, MEMORY_SEARCH_LIMIT)
+    const currentHits: MemorySnippet[] = []
+    const crossHits: MemorySnippet[] = []
+    for (const hit of hits) {
+      if (includedIds.indexOf(hit.messageId) >= 0) {
+        continue
+      }
+      if (hit.conversationId === conversation.id) {
+        currentHits.push(hit)
+      } else if (hit.score >= MEMORY_CROSS_MIN_SCORE) {
+        crossHits.push(hit)
+      }
+    }
+    const selected: MemorySnippet[] = []
+    for (let i = 0; i < currentHits.length && i < MEMORY_TOP_K_CURRENT; i++) {
+      selected.push(currentHits[i])
+    }
+    for (let i = 0; i < crossHits.length && i < MEMORY_TOP_K_CROSS; i++) {
+      selected.push(crossHits[i])
+    }
+
+    const lines: string[] = []
+    let usedChars = 0
+    for (const hit of selected) {
+      const snippet = this.expandMemorySnippet(hit, includedIds, userLabel, assistantLabel, conversation.id)
+      if (snippet.length === 0) {
+        continue
+      }
+      let text = snippet
+      if (text.length > MEMORY_MAX_CHARS) {
+        text = `${text.substring(0, MEMORY_MAX_CHARS)}…`
+      }
+      if (lines.length > 0 && usedChars + text.length > MEMORY_MAX_CHARS) {
+        break
+      }
+      lines.push(text)
+      usedChars += text.length
+    }
+    return lines.join('\n')
+  }
+
+  /**
+   * 组装请求历史：系统提示词 + 前情摘要/开场锚点 + 向量记忆 + 最近窗口消息。
    */
   private buildHistory(conversation: Conversation, skipId: string): ChatApiMessage[] {
     const history: ChatApiMessage[] = []
@@ -485,56 +615,133 @@ export class ChatStore {
     if (maxCount > MAX_CONTEXT_MESSAGES) {
       maxCount = MAX_CONTEXT_MESSAGES
     }
-
-    const selected: ChatApiMessage[] = []
-    const includedIds: string[] = []
-    let usedChars = 0
-    const messages = conversation.messages
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (selected.length >= maxCount) {
-        break
-      }
-      const message = messages[i]
-      if (message.id === skipId) {
-        continue
-      }
-      if (message.content.trim().length === 0) {
-        continue
-      }
-      if (message.status === MessageStatus.ERROR) {
-        continue
-      }
-      const length = message.content.length
-      // 最新一条消息即使超预算也要带上
-      if (selected.length > 0 && usedChars + length > MAX_CONTEXT_CHARS) {
-        break
-      }
-      const item: ChatApiMessage = { role: message.role, content: message.content }
-      selected.push(item)
-      includedIds.push(message.id)
-      usedChars += length
+    let maxChars = profile !== null ? profile.resolveContextChars() : 48000
+    if (maxChars > MAX_CONTEXT_CHARS_LIMIT) {
+      maxChars = MAX_CONTEXT_CHARS_LIMIT
     }
+    const recent: RecentSelection = selectRecentHistory(conversation.messages, skipId, maxCount, maxChars)
 
-    // 长期记忆：向量库检索到的相关历史片段，合并进 system 消息，兼容只接受单条 system 的服务
     let systemContent = this.systemPromptText()
-    const memoryText = this.buildMemoryMessage(conversation, includedIds)
-    if (memoryText.length > 0) {
-      systemContent = `${systemContent}\n\n${memoryText}`
+    const summary = conversation.summary.trim()
+    if (summary.length > 0) {
+      systemContent = `${systemContent}\n\n【前情摘要】\n${summary}`
+    } else if (conversation.messages.length > recent.messages.length) {
+      // 还没摘要但已经丢弃了早期消息：先把会话开头（角色卡/设定）带进去
+      const anchor = buildEarlyAnchor(conversation.messages, EARLY_ANCHOR_MESSAGES, EARLY_ANCHOR_MAX_CHARS)
+      if (anchor.length > 0) {
+        systemContent = `${systemContent}\n\n【开场与设定】\n${anchor}`
+      }
     }
+
+    const memoryText = this.buildMemoryMessage(conversation, recent.includedIds)
+    if (memoryText.length > 0) {
+      systemContent = `${systemContent}\n\n【相关历史记忆】\n${memoryText}`
+    }
+
     const systemMessage: ChatApiMessage = { role: ChatRole.SYSTEM, content: systemContent }
     history.push(systemMessage)
-
-    // selected 是从新到旧，反转成时间顺序
-    for (let i = selected.length - 1; i >= 0; i--) {
-      history.push(selected[i])
+    for (const item of recent.messages) {
+      history.push(item)
     }
+    console.info(`[context] msgs=${recent.messages.length} chars=${systemContent.length} ` +
+      `summary=${summary.length} memory=${memoryText.length}`)
     return history
+  }
+
+  /** 编辑/删除早期消息后清空摘要（摘要覆盖区间被改动时） */
+  private invalidateSummary(conversation: Conversation, changedIndex: number): void {
+    if (conversation.summarizedCount > 0 && changedIndex < conversation.summarizedCount) {
+      conversation.resetSummary()
+    }
+  }
+
+  /** 未摘要前缀达到阈值时异步更新摘要 */
+  private maybeUpdateSummary(conversation: Conversation, maxChunks: number): void {
+    if (conversation.summaryBusy) {
+      return
+    }
+    const profile = this.settings.active
+    if (profile === null || !profile.isReady) {
+      return
+    }
+    const recentWindow = profile.resolveContextMessages()
+    const end = Math.max(0, conversation.messages.length - recentWindow)
+    const pendingCount = end - conversation.summarizedCount
+    if (pendingCount <= 0) {
+      return
+    }
+    let pendingChars = 0
+    for (let i = conversation.summarizedCount; i < end; i++) {
+      pendingChars += conversation.messages[i].content.trim().length
+    }
+    if (pendingCount < SUMMARY_MIN_MESSAGES && pendingChars < SUMMARY_MIN_CHARS) {
+      return
+    }
+    conversation.summaryBusy = true
+    this.runSummary(conversation, maxChunks)
+  }
+
+  private async runSummary(conversation: Conversation, maxChunks: number): Promise<void> {
+    let processed = 0
+    try {
+      while (processed < maxChunks) {
+        const profile = this.settings.active
+        if (profile === null || !profile.isReady) {
+          return
+        }
+        const recentWindow = profile.resolveContextMessages()
+        const end = Math.max(0, conversation.messages.length - recentWindow)
+        if (end <= conversation.summarizedCount) {
+          return
+        }
+        const chunk = selectSummaryChunk(conversation.messages, conversation.summarizedCount, end)
+        if (chunk.messages.length === 0) {
+          return
+        }
+        const baseCursor = conversation.summarizedCount
+        const baseSummary = conversation.summary
+        const baseVersion = conversation.summaryVersion
+        const newSummary = await generateSummary(this.service, profile, baseSummary, chunk.messages)
+        const still = this.conversationStore.find(conversation.id)
+        if (still === null) {
+          return
+        }
+        if (still.summaryVersion !== baseVersion || still.summarizedCount !== baseCursor ||
+          still.summary !== baseSummary) {
+          return
+        }
+        still.summary = newSummary
+        still.summarizedCount = baseCursor + chunk.messages.length
+        still.summaryUpdatedAt = Date.now()
+        persistConversations(this.conversationStore)
+        processed += 1
+      }
+    } catch (e) {
+      const error = e as Error
+      console.error(`[summary] 更新失败: ${error.message}`)
+    } finally {
+      conversation.summaryBusy = false
+    }
+  }
+
+  /** 会话激活/应用启动时预热摘要（不阻塞 UI） */
+  warmUpSummary(): void {
+    const conversation = this.conversationStore.active
+    if (conversation === null) {
+      return
+    }
+    this.maybeUpdateSummary(conversation, SUMMARY_WARMUP_CHUNKS)
   }
 
   /** 组装「生成 3 条玩家候选发言」的请求消息（不注入角色设定，历史按玩家/角色标注） */
   private buildSuggestionMessages(conversation: Conversation): ChatApiMessage[] {
     const messages: ChatApiMessage[] = []
-    const systemMessage: ChatApiMessage = { role: ChatRole.SYSTEM, content: SUGGESTION_SYSTEM_PROMPT }
+    let systemText = SUGGESTION_SYSTEM_PROMPT
+    const summaryText = conversation.summary.trim()
+    if (summaryText.length > 0) {
+      systemText = `${systemText}\n\n【前情摘要】\n${summaryText}`
+    }
+    const systemMessage: ChatApiMessage = { role: ChatRole.SYSTEM, content: systemText }
     messages.push(systemMessage)
 
     const recent = conversation.messages.slice(-SUGGESTION_HISTORY)
@@ -555,6 +762,7 @@ export class ChatStore {
     const lines: string[] = []
     const memoryText = this.buildMemoryMessage(conversation, recentIds, '玩家', '角色')
     if (memoryText.length > 0) {
+      lines.push('【相关历史记忆】')
       lines.push(memoryText)
       lines.push('')
     }
@@ -653,6 +861,8 @@ export class ChatStore {
           aiMessage.status = MessageStatus.DONE
           // 若当前提示词开启了「自动生成选项」，回复结束后生成 3 条候选项
           this.generateSuggestions(conversation)
+          // 回复结束后异步滚动更新前情摘要
+          this.maybeUpdateSummary(conversation, SUMMARY_REPLY_CHUNKS)
         } else {
           aiMessage.status = MessageStatus.ERROR
           aiMessage.error = 'AI 没有返回内容，请检查模型名称后重试'
